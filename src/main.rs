@@ -56,32 +56,45 @@ fn main() -> anyhow::Result<()> {
         .format("%Y-%m-%d")
         .to_string();
 
-    let url = format!(
-        "https://api.github.com/search/commits?q=author:{username}+committer-date:{from}..{to}&sort=committer-date&order=desc&per_page=200",
-    );
-
     let client = reqwest::blocking::Client::builder()
         .user_agent("gh-contribs/0.1")
         .build()?;
 
-    let resp = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {}", token))
-        .header("Accept", "application/vnd.github+json")
-        .send()?
-        .error_for_status()?;
+    let mut all_items = Vec::new();
+    let per_page = 100;
 
-    let text = resp.text()?;
-    let body: SearchResponse = serde_json::from_str(&text)
-        .map_err(|e| anyhow!("failed to parse response: {e}, response: {text:.500}",))?;
+    for page in 1.. {
+        let url = format!(
+            "https://api.github.com/search/commits?q=author:{username}+committer-date:{from}..{to}&sort=committer-date&order=desc&per_page={per_page}&page={page}",
+        );
+
+        let resp = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Accept", "application/vnd.github+json")
+            .send()?
+            .error_for_status()?;
+
+        let text = resp.text()?;
+        let body: SearchResponse = serde_json::from_str(&text)
+            .map_err(|e| anyhow!("failed to parse response: {e}, response: {text:.500}"))?;
+
+        let count = body.items.len();
+        all_items.extend(body.items);
+
+        if count < per_page {
+            break;
+        }
+    }
 
     let mut writer = csv::Writer::from_path(output)?;
     writer.write_record(["date", "message", "repo", "sha"])?;
 
-    for item in &body.items {
+    for item in &all_items {
+        let msg = item.commit.message.replace(['\n', '\r'], " ");
         writer.write_record([
             &item.commit.committer.date,
-            &item.commit.message,
+            &msg,
             &item.repository.full_name,
             &item.sha,
         ])?;
@@ -90,8 +103,8 @@ fn main() -> anyhow::Result<()> {
     writer.flush()?;
 
     println!(
-        "Wrote {} commits for '{username}' to {output}, query: {url}",
-        body.items.len(),
+        "Wrote {} commits for '{username}' to {output}",
+        all_items.len(),
     );
     Ok(())
 }

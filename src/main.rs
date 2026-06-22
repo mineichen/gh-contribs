@@ -32,6 +32,12 @@ struct RepoInfo {
     full_name: String,
 }
 
+#[derive(Deserialize, Default)]
+struct CommitStats {
+    additions: i64,
+    deletions: i64,
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args = env::args();
     let program = args.next().ok_or_else(|| anyhow!("Missing program name"))?;
@@ -88,15 +94,32 @@ fn main() -> anyhow::Result<()> {
     }
 
     let mut writer = csv::Writer::from_path(output)?;
-    writer.write_record(["date", "message", "repo", "sha"])?;
+    writer.write_record(["date", "repo", "sha", "additions", "deletions", "message"])?;
 
     for item in &all_items {
+        let sha = &item.sha;
+        let repo = &item.repository.full_name;
         let msg = item.commit.message.replace(['\n', '\r'], " ");
+
+        let stats_url = format!("https://api.github.com/repos/{repo}/commits/{sha}");
+        let stats_resp = client
+            .get(&stats_url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Accept", "application/vnd.github+json")
+            .send()?
+            .error_for_status()?;
+        let full: serde_json::Value = stats_resp.json()?;
+        let stats =
+            serde_json::from_value::<CommitStats>(full.get("stats").cloned().unwrap_or_default())
+                .unwrap_or_default();
+
         writer.write_record([
             &item.commit.committer.date,
+            repo,
+            sha,
+            &stats.additions.to_string(),
+            &stats.deletions.to_string(),
             &msg,
-            &item.repository.full_name,
-            &item.sha,
         ])?;
     }
 

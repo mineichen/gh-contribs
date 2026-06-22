@@ -17,6 +17,10 @@ struct Args {
         help = "Fetch line additions/deletions (slower — one API call per commit)"
     )]
     stats: bool,
+    #[arg(long, help = "Start date (YYYY-MM-DD, default: 90 days ago)")]
+    since: Option<String>,
+    #[arg(long, help = "End date (YYYY-MM-DD, default: today + 2 days)")]
+    to: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -58,17 +62,20 @@ fn main() -> anyhow::Result<()> {
     let token = env::var("GITHUB_TOKEN")?;
 
     let now = Utc::now();
-    let from = now
-        .checked_sub_days(Days::new(90))
-        .ok_or_else(|| anyhow!("Cannot subtract 90 days from {now}"))?
-        .format("%Y-%m-%d")
-        .to_string();
-    let to = now
-        .checked_add_days(Days::new(2))
-        .ok_or_else(|| anyhow!("Cannot add 2 days to {now}"))?
-        .format("%Y-%m-%d")
-        .to_string();
-
+    let from = args
+        .since
+        .or_else(|| {
+            let earlier = now.checked_sub_days(Days::new(90))?;
+            Some(earlier.format("%Y-%m-%d").to_string())
+        })
+        .ok_or_else(|| anyhow!("Cannot subtract 90 days from {now}"))?;
+    let to = args
+        .to
+        .or_else(|| {
+            let later = now.checked_add_days(Days::new(2))?;
+            Some(later.format("%Y-%m-%d").to_string())
+        })
+        .ok_or_else(|| anyhow!("Cannot add 2 days to {now}"))?;
     let client = reqwest::blocking::Client::builder()
         .user_agent("gh-contribs/0.1")
         .build()?;

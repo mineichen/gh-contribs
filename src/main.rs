@@ -1,6 +1,6 @@
 use std::env;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, Context};
 use chrono::{Days, Utc};
 use clap::Parser;
 use serde::Deserialize;
@@ -58,9 +58,9 @@ struct CommitStats {
 }
 
 fn main() -> anyhow::Result<()> {
+    let script_start = std::time::Instant::now();
     let args = Args::parse();
     let token = env::var("GITHUB_TOKEN")?;
-
     let now = Utc::now();
     let from = args
         .since
@@ -109,28 +109,30 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Fetch per-commit stats via individual commit API (only when opted in).
-    let mut stats_map = Vec::new();
-    stats_map.resize_with(all_items.len(), CommitStats::default);
+    let stats_map: Vec<CommitStats> = if args.stats {
+        all_items
+            .iter()
+            .map(|item| {
+                let url = format!(
+                    "https://api.github.com/repos/{}/commits/{}",
+                    item.repository.full_name, item.sha,
+                );
 
-    if args.stats {
-        for (i, item) in all_items.iter().enumerate() {
-            let url = format!(
-                "https://api.github.com/repos/{}/commits/{}",
-                item.repository.full_name, item.sha,
-            );
+                let resp = client
+                    .get(&url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Accept", "application/vnd.github+json")
+                    .send()?
+                    .error_for_status()?;
 
-            let resp = client
-                .get(&url)
-                .header("Authorization", format!("Bearer {token}"))
-                .header("Accept", "application/vnd.github+json")
-                .send()?
-                .error_for_status()?;
-
-            let full: serde_json::Value = resp.json()?;
-            stats_map[i] = serde_json::from_value(full.get("stats").cloned().unwrap_or_default())
-                .unwrap_or_default();
-        }
-    }
+                let full: serde_json::Value = resp.json()?;
+                serde_json::from_value(full.get("stats").cloned().context("Missing stats")?)
+                    .map_err(anyhow::Error::from)
+            })
+            .collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
 
     let mut writer = csv::Writer::from_path(&args.output)?;
     writer.write_record(["date", "additions", "deletions", "repo", "sha", "message"])?;
@@ -154,10 +156,11 @@ fn main() -> anyhow::Result<()> {
     writer.flush()?;
 
     println!(
-        "Wrote {} commits for '{}' to {}",
+        "Wrote {} commits for '{}' to {} in {:?}",
         all_items.len(),
         args.username,
         args.output,
+        script_start.elapsed()
     );
     Ok(())
 }

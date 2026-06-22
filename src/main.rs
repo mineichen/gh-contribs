@@ -2,7 +2,22 @@ use std::env;
 
 use anyhow::anyhow;
 use chrono::{Days, Utc};
+use clap::Parser;
 use serde::Deserialize;
+
+#[derive(Parser)]
+#[command(about = "Fetch GitHub commits for a user as CSV")]
+struct Args {
+    username: String,
+    #[arg(short, long, default_value = "contributions.csv")]
+    output: String,
+    #[arg(
+        short,
+        long,
+        help = "Fetch line additions/deletions (slower — one API call per commit)"
+    )]
+    stats: bool,
+}
 
 #[derive(Deserialize)]
 struct SearchResponse {
@@ -32,33 +47,25 @@ struct RepoInfo {
     full_name: String,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 struct CommitStats {
     additions: i64,
     deletions: i64,
 }
 
 fn main() -> anyhow::Result<()> {
-    let mut args = env::args();
-    let program = args.next().ok_or_else(|| anyhow!("Missing program name"))?;
-    let username = args
-        .next()
-        .ok_or_else(|| anyhow!("Usage: {program} <github-username> [output.csv]"))?;
-    let output = args.next();
-    let output = output.as_deref().unwrap_or("contributions.csv");
+    let args = Args::parse();
     let token = env::var("GITHUB_TOKEN")?;
 
     let now = Utc::now();
-    let back = Days::new(90);
     let from = now
-        .checked_sub_days(back)
-        .ok_or_else(|| anyhow!("Cannot subtract {back:?} from {now}"))?
+        .checked_sub_days(Days::new(90))
+        .ok_or_else(|| anyhow!("Cannot subtract 90 days from {now}"))?
         .format("%Y-%m-%d")
         .to_string();
-
     let to = now
         .checked_add_days(Days::new(2))
-        .ok_or_else(|| anyhow!("Cannot add 2 to {now}"))?
+        .ok_or_else(|| anyhow!("Cannot add 2 days to {now}"))?
         .format("%Y-%m-%d")
         .to_string();
 
@@ -72,11 +79,12 @@ fn main() -> anyhow::Result<()> {
     for page in 1.. {
         let url = format!(
             "https://api.github.com/search/commits?q=author:{username}+committer-date:{from}..{to}&sort=committer-date&order=desc&per_page={per_page}&page={page}",
+            username = args.username,
         );
 
         let resp = client
             .get(&url)
-            .header("Authorization", format!("Bearer {}", token))
+            .header("Authorization", format!("Bearer {token}"))
             .header("Accept", "application/vnd.github+json")
             .send()?
             .error_for_status()?;
@@ -93,32 +101,45 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    let mut writer = csv::Writer::from_path(output)?;
-    writer.write_record(["date", "repo", "sha", "additions", "deletions", "message"])?;
+    // Fetch per-commit stats via individual commit API (only when opted in).
+    let mut stats_map = Vec::new();
+    stats_map.resize_with(all_items.len(), CommitStats::default);
 
-    for item in &all_items {
+    if args.stats {
+        for (i, item) in all_items.iter().enumerate() {
+            let url = format!(
+                "https://api.github.com/repos/{}/commits/{}",
+                item.repository.full_name, item.sha,
+            );
+
+            let resp = client
+                .get(&url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", "application/vnd.github+json")
+                .send()?
+                .error_for_status()?;
+
+            let full: serde_json::Value = resp.json()?;
+            stats_map[i] = serde_json::from_value(full.get("stats").cloned().unwrap_or_default())
+                .unwrap_or_default();
+        }
+    }
+
+    let mut writer = csv::Writer::from_path(&args.output)?;
+    writer.write_record(["date", "additions", "deletions", "repo", "sha", "message"])?;
+
+    for (i, item) in all_items.iter().enumerate() {
         let sha = &item.sha;
         let repo = &item.repository.full_name;
         let msg = item.commit.message.replace(['\n', '\r'], " ");
-
-        let stats_url = format!("https://api.github.com/repos/{repo}/commits/{sha}");
-        let stats_resp = client
-            .get(&stats_url)
-            .header("Authorization", format!("Bearer {}", token))
-            .header("Accept", "application/vnd.github+json")
-            .send()?
-            .error_for_status()?;
-        let full: serde_json::Value = stats_resp.json()?;
-        let stats =
-            serde_json::from_value::<CommitStats>(full.get("stats").cloned().unwrap_or_default())
-                .unwrap_or_default();
+        let stats = &stats_map[i];
 
         writer.write_record([
             &item.commit.committer.date,
-            repo,
-            sha,
             &stats.additions.to_string(),
             &stats.deletions.to_string(),
+            repo,
+            sha,
             &msg,
         ])?;
     }
@@ -126,8 +147,10 @@ fn main() -> anyhow::Result<()> {
     writer.flush()?;
 
     println!(
-        "Wrote {} commits for '{username}' to {output}",
+        "Wrote {} commits for '{}' to {}",
         all_items.len(),
+        args.username,
+        args.output,
     );
     Ok(())
 }

@@ -1,14 +1,16 @@
 use std::env;
 
 use anyhow::{anyhow, Context};
-use chrono::{Days, Utc};
-use clap::Parser;
+use chrono::{DateTime, Days, Utc};
+use clap::{CommandFactory, Parser};
 use futures::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 
 #[derive(Parser)]
-#[command(about = "Fetch GitHub commits for a user as CSV")]
+#[command(about = "Fetch GitHub commits for a user as CSV", disable_help_flag = true)]
 struct Args {
+    #[arg(long = "help", help = "Print help")]
+    help: bool,
     username: String,
     #[arg(short, long, default_value = "contributions.csv")]
     output: String,
@@ -22,6 +24,8 @@ struct Args {
     since: Option<String>,
     #[arg(long, help = "End date (YYYY-MM-DD, default: today + 2 days)")]
     to: Option<String>,
+    #[arg(short = 'h', long = "human", help = "Format dates in human-friendly format with timezone offset")]
+    human: bool,
 }
 
 #[derive(Deserialize)]
@@ -61,7 +65,16 @@ struct CommitStats {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let script_start = std::time::Instant::now();
-    let args = Args::parse();
+    let args = match Args::try_parse() {
+        Ok(a) if a.help => {
+            let mut cmd = Args::command();
+            cmd.print_help()?;
+            println!();
+            return Ok(());
+        }
+        Ok(a) => a,
+        Err(e) => return Err(e.into())
+    };
     let token = env::var("GITHUB_TOKEN")?;
     let now = Utc::now();
     let from = args
@@ -141,19 +154,69 @@ async fn main() -> anyhow::Result<()> {
         Vec::new()
     };
 
+    let date_fmt = if args.human {
+        if let Some(item) = all_items.first() {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(&item.commit.committer.date) {
+                let offset = dt.offset().local_minus_utc();
+                if offset < 0 {
+                    "%m/%d/%Y %H:%M"
+                } else if offset / 3600 <= 3 {
+                    "%d.%m.%Y %H:%M"
+                } else {
+                    "%Y-%m-%d %H:%M"
+                }
+            } else {
+                "%Y-%m-%d %H:%M"
+            }
+        } else {
+            "%Y-%m-%d %H:%M"
+        }
+    } else {
+        ""
+    };
+
     let mut output_buf: Vec<u8> = Vec::new();
     {
         let mut writer = csv::Writer::from_writer(std::io::Cursor::new(&mut output_buf));
-        writer.write_record(["date", "additions", "deletions", "repo", "sha", "message"])?;
+        let date_header = if args.human {
+            if let Some(item) = all_items.first() {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&item.commit.committer.date) {
+                    let offset = dt.offset().local_minus_utc();
+                    let hours = offset / 3600;
+                    let mins = (offset.abs() / 60) % 60;
+                    let suffix = if mins == 0 {
+                        if hours >= 0 { format!("UTC+{hours}") } else { format!("UTC{hours}") }
+                    } else {
+                        let sign = if hours >= 0 { '+' } else { '-' };
+                        format!("UTC{sign}{}:{:02}", hours.abs(), mins)
+                    };
+                    format!("time ({suffix})")
+                } else {
+                    "time".to_string()
+                }
+            } else {
+                "time".to_string()
+            }
+        } else {
+            "date".to_string()
+        };
+        writer.write_record([&date_header, "additions", "deletions", "repo", "sha", "message"])?;
 
         for (i, item) in all_items.iter().enumerate() {
             let sha = &item.sha;
             let repo = &item.repository.full_name;
             let msg = item.commit.message.replace(['\n', '\r'], " ");
             let stats = &stats_map[i];
+            let date = if args.human {
+                DateTime::parse_from_rfc3339(&item.commit.committer.date)
+                    .map(|dt| dt.format(date_fmt).to_string())
+                    .unwrap_or_else(|_| item.commit.committer.date.clone())
+            } else {
+                item.commit.committer.date.clone()
+            };
 
             writer.write_record([
-                &item.commit.committer.date,
+                &date,
                 &stats.additions.to_string(),
                 &stats.deletions.to_string(),
                 repo,
